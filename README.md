@@ -66,6 +66,39 @@ export default app;
 
 That's a complete MCP server — OAuth flow, per-client bearer tokens, tool dispatch, error handling, all wired through the toolkit.
 
+## Automatic renewal
+
+By default a login is an access token that lasts 30 days, after which someone has to sign in again. A server can opt in to the OAuth `refresh_token` grant so clients renew their own logins:
+
+```ts
+createOAuthServer({
+  // ...your other options
+  refreshTokens: {}, // or { ttlSeconds: 30 * 24 * 60 * 60 }
+});
+```
+
+`ttlSeconds` is optional. If set, it must be an integer of at least 60, otherwise `createOAuthServer` throws at startup. Without `refreshTokens`, the `refresh_token` grant stays off.
+
+### Lifetimes and rotation
+
+- **Access token:** 3600 seconds (one hour), unless `accessTokenTtlSeconds` is set. An explicit value still wins.
+- **Refresh token:** 90 days from its last use, or `ttlSeconds`. Each renewal restarts the period.
+
+Sign-in returns a refresh token with the access token. To renew, the client sends `grant_type=refresh_token`, `refresh_token` and `client_id` to `/token`. Each renewal issues a new refresh token. The previous one keeps working until the new one is used, so a client that never received the reply can try again.
+
+Logins issued before you enable renewal are not renewable. Their access tokens keep working until they expire; sign in once more to get a renewable login.
+
+### Ending a login
+
+- **Change the approval code.** Renewal is refused at once. Access tokens already issued last until they expire: up to one hour by default, longer for tokens issued with a longer lifetime (including 30-day tokens from before you enabled renewal).
+- **Cut access immediately.** Delete the `bearer:` and `refresh_login:` keys from the KV namespace. Cloudflare KV can take a minute or so to apply a deletion everywhere.
+
+### Known limits
+
+- A retired refresh token is refused, but it does not cancel the whole login. A thief who renews twice with a stolen token before the owner renews takes over that login until the approval code changes or its `refresh_login:` record is deleted.
+- Two renewals of one refresh token at the same moment can leave one caller with a dead token. Avoid sharing one login between processes.
+- KV stores a fingerprint of the approval code. Someone who can read KV can use it to guess a weak code offline, so use long random approval codes.
+
 ## Modules
 
 The toolkit is organised into small, independently-importable modules:
