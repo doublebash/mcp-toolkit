@@ -37,7 +37,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:node": "vitest run --config vitest.node.config.ts"
   },
   "author": "Bashar Basheer",
   "license": "MIT",
