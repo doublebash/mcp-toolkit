@@ -91,7 +91,7 @@ Logins issued before you enable renewal are not renewable. Their access tokens k
 ### Ending a login
 
 - **Change the approval code.** Renewal is refused at once. Access tokens already issued last until they expire: up to one hour by default, longer for tokens issued with a longer lifetime (including 30-day tokens from before you enabled renewal).
-- **Cut access immediately.** First change the approval code: once the new code is live, renewal is refused whatever KV still serves. Then delete the `bearer:` and `refresh_login:` keys from the KV namespace. Deleting without changing the code first can silently fail, because a renewal already in flight, or one served from a cached record within KV's roughly 60-second window, can write a deleted `refresh_login:` record back. Cloudflare KV can take a minute or so to apply a deletion everywhere.
+- **Cut access immediately.** First change the approval code: once the new code is live, renewal is refused whatever KV still serves. Then delete the `bearer:` and `refresh_login:` keys from the KV namespace. Deleting without changing the code first can silently fail, because a renewal already in flight, or one served from a cached record within KV's roughly 60-second window, can write a deleted `refresh_login:` record back. Cloudflare KV can take a minute or so to apply a deletion everywhere. A sign-in approved before the change can still be exchanged for a new access token until its sign-in code expires (5 minutes by default, set by `authCodeTtlSeconds`), so delete the `bearer:` keys again a minute or so after that.
 
 ### Turning renewal off
 
