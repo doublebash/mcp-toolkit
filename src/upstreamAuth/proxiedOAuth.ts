@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { decryptAtRest, encryptAtRest } from "../crypto/encryption.js";
+import { ToolError } from "../errors/ToolError.js";
 import { log } from "../log/log.js";
 
 const DEFAULT_REFRESH_SKEW_MS = 5 * 60 * 1000;
@@ -42,6 +43,15 @@ export interface ProxiedOAuthStoreOptions {
   refreshLockMaxAttempts?: number;
   /** Optional callback to revoke the upstream refresh token (e.g. RFC 7009 /revoke). */
   revokeUpstream?: (refreshToken: string) => Promise<void>;
+  /** Name used in error messages shown to the model (e.g. 'Xero'). Default 'upstream'. */
+  upstreamName?: string;
+  /**
+   * What to do when the refresh lock can't be taken within `refreshLockMaxAttempts`.
+   * 'throw' (default) fails the call. 'refresh' refreshes anyway, without the lock: use it
+   * only for upstreams that accept the previous refresh token for a while after rotating it
+   * (Xero allows 30 minutes), since two callers may then refresh at once.
+   */
+  onLockTimeout?: "throw" | "refresh";
 }
 
 export interface ProxiedOAuthStore {
@@ -65,6 +75,16 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
   const lockBackoff = options.refreshLockBackoffMs ?? DEFAULT_REFRESH_LOCK_BACKOFF_MS;
   const lockMaxAttempts = options.refreshLockMaxAttempts ?? DEFAULT_REFRESH_LOCK_MAX_ATTEMPTS;
   const REFRESH_LOCK_KEY = lockKey(options.tokensKey);
+  const upstreamName = options.upstreamName ?? "upstream";
+
+  function notAuthenticated(): ToolError {
+    return new ToolError({
+      userMessage: `${upstreamName} is not connected. Re-authorise the connection.`,
+      internalMessage: "upstream not authenticated",
+      status: 401,
+      upstreamName,
+    });
+  }
 
   async function saveTokens(tokens: TokenData): Promise<void> {
     const ciphertext = await encryptAtRest(
@@ -106,6 +126,9 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
 
   async function acquireLock(token: string): Promise<boolean> {
     const existing = await options.kv.get(REFRESH_LOCK_KEY);
+    // KV is eventually consistent, so the read-back below can miss a lock this caller
+    // just wrote. Recognise our own lock on the next attempt instead of waiting on it.
+    if (existing === token) return true;
     if (existing) return false;
     await options.kv.put(REFRESH_LOCK_KEY, token, { expirationTtl: lockTtl });
     // Verify-after-put: read it back to confirm we own it (best-effort CAS on last-write-wins KV).
@@ -136,12 +159,22 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
       body,
     });
     if (!response.ok) {
-      throw new Error(`token refresh failed: ${response.status}`);
+      throw new ToolError({
+        userMessage: `${upstreamName} refused to renew its sign-in (HTTP ${response.status}). Try again; if it keeps failing, re-authorise the connection.`,
+        internalMessage: `token refresh failed: ${response.status}`,
+        status: response.status === 400 || response.status === 401 ? 401 : 502,
+        upstreamName,
+      });
     }
     const data = (await response.json()) as Record<string, unknown>;
     const accessToken = data["access_token"];
     if (typeof accessToken !== "string") {
-      throw new Error("token refresh: missing access_token");
+      throw new ToolError({
+        userMessage: `${upstreamName} sent an unusable sign-in renewal. Try again.`,
+        internalMessage: "token refresh: missing access_token",
+        status: 502,
+        upstreamName,
+      });
     }
     const newRefreshToken =
       typeof data["refresh_token"] === "string" && (data["refresh_token"] as string).length > 0
@@ -161,7 +194,7 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
 
   async function getValidAccessToken(): Promise<string> {
     const tokens = await getTokens();
-    if (!tokens) throw new Error("upstream not authenticated");
+    if (!tokens) throw notAuthenticated();
 
     if (Date.now() < tokens.expires_at - refreshSkewMs) {
       return tokens.access_token;
@@ -173,7 +206,7 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
       if (await acquireLock(lockToken)) {
         try {
           const fresh = await getTokens();
-          if (!fresh) throw new Error("upstream not authenticated");
+          if (!fresh) throw notAuthenticated();
           if (Date.now() < fresh.expires_at - refreshSkewMs) {
             return fresh.access_token;
           }
@@ -190,8 +223,23 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
         return polled.access_token;
       }
     }
-    log.warn("refresh_lock_timeout", { tokensKey: options.tokensKey, attempts });
-    throw new Error("token refresh: could not acquire lock");
+    log.warn("refresh_lock_timeout", {
+      tokensKey: options.tokensKey,
+      attempts,
+      action: options.onLockTimeout ?? "throw",
+    });
+    if (options.onLockTimeout === "refresh") {
+      const current = await getTokens();
+      if (!current) throw notAuthenticated();
+      if (Date.now() < current.expires_at - refreshSkewMs) return current.access_token;
+      return (await performRefresh(current)).access_token;
+    }
+    throw new ToolError({
+      userMessage: `${upstreamName} sign-in renewal is busy. Wait a minute and try again.`,
+      internalMessage: "token refresh: could not acquire lock",
+      status: 503,
+      upstreamName,
+    });
   }
 
   return { saveTokens, getTokens, getValidAccessToken, clearTokens };

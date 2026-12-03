@@ -4,6 +4,7 @@ import {
   createProxiedOAuthStore,
   type TokenData,
 } from "../../src/upstreamAuth/proxiedOAuth.js";
+import { ToolError } from "../../src/errors/ToolError.js";
 
 interface TestEnv {
   TEST_KV: KVNamespace;
@@ -120,4 +121,91 @@ describe("proxiedOAuthStore", () => {
     const store = makeStore();
     await expect(store.getValidAccessToken()).rejects.toThrow();
   });
+
+  it("throws a ToolError naming the upstream when there are no tokens", async () => {
+    const store = makeStore({ upstreamName: "Xero" });
+    const err = await store.getValidAccessToken().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolError);
+    expect((err as ToolError).userMessage).toContain("Xero");
+    expect((err as ToolError).internalMessage).toBe("upstream not authenticated");
+  });
+
+  it("throws a ToolError with the upstream status when refresh is refused", async () => {
+    const store = makeStore({ upstreamName: "Xero" });
+    await store.saveTokens(expired);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 400 }));
+    const err = await store.getValidAccessToken().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolError);
+    expect((err as ToolError).userMessage).toContain("400");
+    expect((err as ToolError).internalMessage).toBe("token refresh failed: 400");
+    expect((err as ToolError).upstreamName).toBe("Xero");
+  });
+
+  it("acquires its own lock when the read-back after writing it was stale", async () => {
+    // KV is eventually consistent: the read right after a put can miss it. The caller
+    // must still recognise the lock it wrote, instead of waiting on itself until the TTL.
+    let staleReadsLeft = 1;
+    const kv = wrapKv(testEnv.TEST_KV, async (key, real) => {
+      if (key === LOCK && lockWritten && staleReadsLeft > 0) {
+        staleReadsLeft -= 1;
+        return null;
+      }
+      return real(key);
+    });
+    const store = makeStore({ kv });
+    await store.saveTokens(expired);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(refreshOk());
+    await expect(store.getValidAccessToken()).resolves.toBe("at-2");
+  });
+
+  it("by default throws a ToolError when the lock stays held by someone else", async () => {
+    const kv = wrapKv(testEnv.TEST_KV, async (key, real) =>
+      key === LOCK ? "someone-else" : real(key),
+    );
+    const store = makeStore({ kv, upstreamName: "Xero" });
+    await store.saveTokens(expired);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const err = await store.getValidAccessToken().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ToolError);
+    expect((err as ToolError).internalMessage).toBe("token refresh: could not acquire lock");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("refreshes without the lock on timeout when onLockTimeout is 'refresh'", async () => {
+    const kv = wrapKv(testEnv.TEST_KV, async (key, real) =>
+      key === LOCK ? "someone-else" : real(key),
+    );
+    const store = makeStore({ kv, onLockTimeout: "refresh" });
+    await store.saveTokens(expired);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(refreshOk());
+    await expect(store.getValidAccessToken()).resolves.toBe("at-2");
+    expect((await store.getTokens())?.refresh_token).toBe("rt-2");
+  });
 });
+
+const LOCK = "test_tokens:refresh-lock";
+let lockWritten = false;
+
+function refreshOk(): Response {
+  return new Response(
+    JSON.stringify({ access_token: "at-2", refresh_token: "rt-2", expires_in: 1800 }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
+}
+
+/** KV wrapper whose reads go through `get`; writes and deletes reach the real namespace. */
+function wrapKv(
+  real: KVNamespace,
+  get: (key: string, real: (key: string) => Promise<string | null>) => Promise<string | null>,
+): KVNamespace {
+  lockWritten = false;
+  return {
+    get: (key: string) => get(key, (k) => real.get(k)),
+    put: async (key: string, value: string, opts?: KVNamespacePutOptions) => {
+      if (key === LOCK) lockWritten = true;
+      await real.put(key, value, opts);
+    },
+    delete: (key: string) => real.delete(key),
+    list: (opts?: KVNamespaceListOptions) => real.list(opts),
+  } as unknown as KVNamespace;
+}
