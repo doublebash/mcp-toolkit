@@ -4,6 +4,8 @@ import { ToolError } from "../errors/ToolError.js";
 import { log } from "../log/log.js";
 
 const DEFAULT_REFRESH_SKEW_MS = 5 * 60 * 1000;
+/** Well inside the lock TTL, so a hung upstream cannot outlive the lock. */
+const REFRESH_TIMEOUT_MS = 15_000;
 const DEFAULT_REFRESH_LOCK_TTL_S = 60;
 const DEFAULT_REFRESH_LOCK_BACKOFF_MS = 200;
 const DEFAULT_REFRESH_LOCK_MAX_ATTEMPTS = 25;
@@ -95,19 +97,20 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
     await options.kv.put(options.tokensKey, ciphertext);
   }
 
+  // Unreadable tokens are left in place: a wrong or missing secret is recoverable by
+  // restoring it, and a new sign-in overwrites them. Deleting here would turn a config
+  // slip into a lost connection.
   async function getTokens(): Promise<TokenData | null> {
     const raw = await options.kv.get(options.tokensKey);
     if (!raw) return null;
     try {
       const plaintext = await decryptAtRest(raw, options.encryptionSecret, options.encryptionNamespace);
       const parsed = tokenDataSchema.safeParse(JSON.parse(plaintext));
-      if (!parsed.success) {
-        await options.kv.delete(options.tokensKey).catch(() => {});
-        return null;
-      }
-      return parsed.data;
+      if (parsed.success) return parsed.data;
+      log.warn("stored_tokens_unreadable", { tokensKey: options.tokensKey, reason: "invalid_shape" });
+      return null;
     } catch {
-      await options.kv.delete(options.tokensKey).catch(() => {});
+      log.warn("stored_tokens_unreadable", { tokensKey: options.tokensKey, reason: "decrypt_failed" });
       return null;
     }
   }
@@ -153,11 +156,22 @@ export function createProxiedOAuthStore(options: ProxiedOAuthStoreOptions): Prox
       "Content-Type": "application/x-www-form-urlencoded",
       ...(options.refreshHeaders ? options.refreshHeaders() : {}),
     };
-    const response = await fetch(options.refreshEndpoint, {
-      method: "POST",
-      headers,
-      body,
-    });
+    let response: Response;
+    try {
+      response = await fetch(options.refreshEndpoint, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+      });
+    } catch (cause) {
+      throw new ToolError({
+        userMessage: `${upstreamName} could not be reached to renew its sign-in. Try again.`,
+        internalMessage: `token refresh: ${cause instanceof Error ? cause.message : String(cause)}`,
+        status: 504,
+        upstreamName,
+      });
+    }
     if (!response.ok) {
       throw new ToolError({
         userMessage: `${upstreamName} refused to renew its sign-in (HTTP ${response.status}). Try again; if it keeps failing, re-authorise the connection.`,

@@ -148,9 +148,10 @@ export function createMcpRouter<Env extends object>(
             ok: true,
             duration_ms: Date.now() - startedAt,
           });
-          return ok({
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          });
+          // A string is already the text to show; stringifying it again would escape every
+          // quote and newline in it.
+          const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+          return ok({ content: [{ type: "text", text }] });
         } catch (e) {
           const isTool = e instanceof ToolError;
           const userMessage = isTool ? e.userMessage : "tool execution failed";

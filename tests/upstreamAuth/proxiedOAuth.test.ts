@@ -61,14 +61,18 @@ describe("proxiedOAuthStore", () => {
     expect(loaded?.access_token).toBe("at-1");
   });
 
-  it("returns null + clears KV if decryption fails (e.g. secret rotated)", async () => {
-    const a = makeStore({ encryptionSecret: "secret-a" });
-    await a.saveTokens(fresh);
-    const b = makeStore({ encryptionSecret: "secret-b" });
-    const result = await b.getTokens();
-    expect(result).toBeNull();
-    expect(await testEnv.TEST_KV.get("test_tokens")).toBeNull();
-  });
+  it.each(["secret-b", ""])(
+    "returns null but keeps the stored tokens when the secret is wrong (%j)",
+    async (wrongSecret) => {
+      const good = makeStore({ encryptionSecret: "secret-a" });
+      await good.saveTokens(fresh);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(await makeStore({ encryptionSecret: wrongSecret }).getTokens()).toBeNull();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("stored_tokens_unreadable"));
+      // Restoring the right secret must bring the connection back.
+      expect((await good.getTokens())?.refresh_token).toBe("rt-1");
+    },
+  );
 
   it("returns the cached access_token when it isn't near expiry", async () => {
     const store = makeStore();
@@ -139,6 +143,18 @@ describe("proxiedOAuthStore", () => {
     expect((err as ToolError).userMessage).toContain("400");
     expect((err as ToolError).internalMessage).toBe("token refresh failed: 400");
     expect((err as ToolError).upstreamName).toBe("Xero");
+  });
+
+  it("gives the refresh request a timeout and reports an unreachable upstream", async () => {
+    const store = makeStore({ upstreamName: "Xero" });
+    await store.saveTokens(expired);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new DOMException("timed out", "TimeoutError"));
+    const err = await store.getValidAccessToken().catch((e: unknown) => e);
+    expect(fetchSpy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(err).toBeInstanceOf(ToolError);
+    expect((err as ToolError).status).toBe(504);
   });
 
   it("acquires its own lock when the read-back after writing it was stale", async () => {
